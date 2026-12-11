@@ -1,0 +1,3 @@
+# The bot runs on Linux: keep Unix line endings so install.sh and the Docker build work.
+* text=auto eol=lf
+*.svg text eol=lf

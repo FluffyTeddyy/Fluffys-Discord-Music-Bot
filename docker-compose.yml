@@ -1,0 +1,41 @@
+name: discord-music-bot # fixed, so the song cache volume survives renaming the folder
+
+services:
+  bot:
+    build: .
+    image: discord-music-bot
+    container_name: music-bot
+    restart: unless-stopped
+    env_file: .env
+    # These win over .env so the paths inside the image always match.
+    environment:
+      DATA_DIR: /data
+      DASHBOARD_PORT: "8080"
+      YTDLP_PATH: /opt/ytdlp/bin/yt-dlp
+      FFMPEG_PATH: ffmpeg
+    volumes:
+      - music-data:/data # song cache, settings, dashboard secret
+      # Optional YouTube cookies (see README). Create the file first, then uncomment:
+      # - ./cookies.txt:/cookies.txt:ro
+    ports:
+      - "8080:8080" # web dashboard; change the left number to use another port on the Pi
+    # Keeps the Pi responsive even if something goes wrong.
+    mem_limit: 768m
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"
+
+  # Optional: proof-of-origin token helper. Only needed if YouTube starts saying
+  # "Sign in to confirm you're not a bot" a lot. Start with:  docker compose --profile pot up -d
+  # and set POT_PROVIDER_URL=http://bgutil:4416 in .env.
+  bgutil:
+    image: brainicism/bgutil-ytdlp-pot-provider
+    container_name: music-bot-pot
+    restart: unless-stopped
+    init: true
+    profiles: ["pot"]
+
+volumes:
+  music-data:

@@ -1,0 +1,23 @@
+{
+  "name": "discord-music-bot",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Self-hosted Discord music bot: YouTube/Spotify/SoundCloud, autoplay radio, web dashboard, automatic fallbacks when a song won't play.",
+  "type": "module",
+  "main": "src/index.js",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "selftest": "node scripts/selftest.js",
+    "package": "node scripts/package.js",
+    "test": "node --test \"test/*.test.js\""
+  },
+  "dependencies": {
+    "@discordjs/voice": "^0.19.2",
+    "discord.js": "^14.28.1",
+    "opusscript": "^0.0.8",
+    "ws": "^8.23.2"
+  }
+}

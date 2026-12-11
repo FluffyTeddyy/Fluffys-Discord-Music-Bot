@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <meta name="color-scheme" content="dark" />
+    <title>Music</title>
+    <link rel="icon" href="icon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="style.css" />
+    <script src="app.js" defer></script>
+  </head>
+  <body>
+    <div id="gate" class="gate">
+      <img src="icon.svg" alt="" width="56" height="56" />
+      <h1>Music dashboard</h1>
+      <p id="gate-text">Connecting…</p>
+    </div>
+
+    <div id="app" class="app" hidden>
+      <header class="top">
+        <div class="guild">
+          <img id="guild-icon" class="guild-icon" alt="" hidden />
+          <div>
+            <div id="guild-name" class="guild-name"></div>
+            <div id="voice" class="muted small"></div>
+          </div>
+        </div>
+        <div class="me">
+          <span id="conn" class="dot" title="Connected"></span>
+          <img id="me-avatar" class="avatar" alt="" hidden />
+          <span id="me-name" class="small"></span>
+        </div>
+      </header>
+
+      <main class="grid">
+        <section class="card now">
+          <div class="art-wrap">
+            <img id="art" class="art" alt="" hidden />
+            <div id="art-empty" class="art art-empty">♪</div>
+          </div>
+          <div class="now-info">
+            <div id="now-status" class="eyebrow">Nothing playing</div>
+            <a id="now-title" class="now-title" target="_blank" rel="noopener noreferrer"></a>
+            <div id="now-sub" class="muted"></div>
+            <div id="now-note" class="note" hidden></div>
+
+            <div class="progress">
+              <span id="pos" class="time">0:00</span>
+              <input id="seek" type="range" min="0" max="100" value="0" step="1" aria-label="Seek" />
+              <span id="dur" class="time">0:00</span>
+            </div>
+
+            <div class="controls">
+              <button id="btn-back" class="icon" title="Back (restart / previous)" aria-label="Back">⏮</button>
+              <button id="btn-toggle" class="icon big" title="Play / pause" aria-label="Play or pause">▶</button>
+              <button id="btn-skip" class="icon" title="Skip" aria-label="Skip">⏭</button>
+              <button id="btn-stop" class="icon" title="Stop and leave" aria-label="Stop">⏹</button>
+            </div>
+
+            <div class="toggles">
+              <button id="btn-loop" class="pill" title="Loop: off → song → queue">🔁 Loop: off</button>
+              <button id="btn-autoplay" class="pill" title="Keep playing similar songs when the queue ends">📻 Autoplay</button>
+              <button id="btn-shuffle" class="pill" title="Shuffle the queue">🔀 Shuffle</button>
+              <label class="volume" title="Volume">
+                <span id="vol-icon">🔊</span>
+                <input id="volume" type="range" min="0" max="200" step="5" value="80" aria-label="Volume" />
+                <span id="vol-val" class="small">80%</span>
+              </label>
+            </div>
+          </div>
+        </section>
+
+        <section class="card add">
+          <form id="add-form" class="add-row" autocomplete="off">
+            <input id="add-input" type="text" maxlength="500" placeholder="Song name, or a YouTube / Spotify / SoundCloud link" />
+            <button type="submit" class="primary">Add</button>
+            <button type="button" id="btn-search" title="Show results to pick from">Search</button>
+          </form>
+          <label class="small muted check"><input id="add-next" type="checkbox" /> Play next (after the current song)</label>
+          <ul id="results" class="list results" hidden></ul>
+        </section>
+
+        <section class="card queue">
+          <div class="card-head">
+            <h2>Up next <span id="queue-count" class="muted small"></span></h2>
+            <button id="btn-clear" class="ghost small">Clear</button>
+          </div>
+          <ul id="queue" class="list"></ul>
+          <p id="queue-empty" class="muted small empty">The queue is empty. Add something above.</p>
+        </section>
+
+        <section class="card history">
+          <div class="card-head"><h2>Recently played</h2></div>
+          <ul id="history" class="list"></ul>
+          <p id="history-empty" class="muted small empty">Nothing yet.</p>
+        </section>
+      </main>
+    </div>
+
+    <div id="toasts" class="toasts" aria-live="polite"></div>
+  </body>
+</html>
