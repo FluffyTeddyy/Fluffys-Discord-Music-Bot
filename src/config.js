@@ -63,9 +63,6 @@ export const config = {
   token: env('DISCORD_TOKEN'),
   guildIds: list('GUILD_IDS'),
   dataDir,
-  cacheDir: path.resolve(ROOT, env('CACHE_DIR', path.join(dataDir, 'cache'))),
-  cacheMaxBytes: num('CACHE_MAX_MB', 1000) * 1024 * 1024,
-  maxCacheTrackSeconds: num('MAX_CACHE_TRACK_MINUTES', 30) * 60,
 
   ytdlpPath: env('YTDLP_PATH', 'yt-dlp'),
   ffmpegPath: env('FFMPEG_PATH', 'ffmpeg'),
@@ -91,5 +88,3 @@ export const config = {
   djRole: env('DJ_ROLE'),
   logLevel: env('LOG_LEVEL', 'info'),
 };
-
-fs.mkdirSync(config.cacheDir, { recursive: true });

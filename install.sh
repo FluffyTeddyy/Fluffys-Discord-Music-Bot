@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Installs (or updates) the music bot on a Raspberry Pi with a 64-bit OS, or any Linux machine.
 # Run it from this folder:   bash install.sh
-# Running it again later is safe: it keeps your settings (.env) and the song cache.
+# Running it again later is safe: it keeps your settings (.env) and the bot's data.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -96,8 +96,23 @@ invite=$(grep -oE 'https://discord\.com/oauth2/authorize[^[:space:]]*' <<<"$logs
 [ -n "$invite" ] || warn "The bot hasn't logged in yet. Check what it says with:  $COMPOSE logs -f bot"
 
 # --- 5. Check that YouTube works from here ----------------------------------
-say "Checking that songs can be found and downloaded from this network..."
+say "Checking that songs can be found and played from this network..."
 $COMPOSE exec -T bot node scripts/selftest.js || warn "Some checks failed (see above). The README's Troubleshooting section explains what to do."
+
+# --- 6. Nightly self-update -------------------------------------------------
+# Every night (around 4 AM) update.sh checks GitHub for a new version and installs it once no
+# music is playing. AUTO_UPDATE=false in .env turns it off. Developer copies (with .git) are left alone.
+if [ ! -d .git ]; then
+  if command -v crontab >/dev/null 2>&1; then
+    tag="# discord-music-bot auto-update"
+    line="$((RANDOM % 60)) 4 * * * cd \"$PWD\" && bash update.sh --auto $tag"
+    { crontab -l 2>/dev/null | grep -vF "$tag" || true; echo "$line"; } | crontab - \
+      && say "Nightly updates are on (see update.log; AUTO_UPDATE=false in .env turns them off)." \
+      || warn "Couldn't set up nightly updates. You can still update by hand with: bash update.sh"
+  else
+    warn "cron isn't installed, so the bot can't update itself at night. Update by hand with: bash update.sh"
+  fi
+fi
 
 # --- Done -------------------------------------------------------------------
 say "Done! The bot is running and starts by itself after a reboot."
@@ -111,6 +126,7 @@ Handy commands (run them in this folder):
   $COMPOSE restart bot      restart it
   $COMPOSE down             stop it
   nano .env                 change settings, then: $COMPOSE up -d
+  bash update.sh            install a new version now (it also does this by itself at night)
 EOF
 if [ "$added_group" = yes ]; then
   echo

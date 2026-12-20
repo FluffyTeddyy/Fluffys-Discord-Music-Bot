@@ -49,7 +49,7 @@ export function parseYouTubeUrl(input) {
 }
 
 async function youtubeVideoQuick(videoId) {
-  // oEmbed answers in a fraction of a second; the duration is filled in once the audio is downloaded.
+  // oEmbed answers in a fraction of a second; the duration is filled in when the audio stream is looked up.
   const url = `https://www.youtube.com/watch?v=${videoId}`;
   try {
     const res = await fetch(`https://www.youtube.com/oembed?format=json&url=${encodeURIComponent(url)}`, {

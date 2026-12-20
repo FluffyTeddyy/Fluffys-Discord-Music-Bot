@@ -15,7 +15,7 @@ import {
 import { config } from '../config.js';
 import { logger } from '../log.js';
 import { sleep } from '../util/proc.js';
-import { spawnStream, YtdlpError, friendlyReason } from '../sources/ytdlp.js';
+import { spawnStream, resolveStream, ffmpegInputArgs, YtdlpError, friendlyReason } from '../sources/ytdlp.js';
 import { matchMetadata, findAlternates, makeTrack, UserError } from '../sources/resolve.js';
 import { getGuildSettings, setGuildSetting } from '../store.js';
 import { Autoplay } from './autoplay.js';
@@ -27,11 +27,22 @@ const MAX_FAIL_STREAK = 5;
 const MAX_STREAM_RESTARTS = 3;
 const LOOP_MODES = ['off', 'track', 'queue'];
 
-// track -> Promise<{ mode: 'file'|'stream', file?, key?, url?, gainDb? }>
+// Even loudness: about what YouTube and Spotify normalise to.
+const LOUDNORM = 'loudnorm=I=-14:TP=-1.5:LRA=11';
+
+// track -> Promise<{ mode: 'direct'|'pipe', url, stream }>
+//   direct: ffmpeg reads stream.url (the site's audio link) itself
+//   pipe:   yt-dlp fetches the page url and pipes the audio into ffmpeg (live streams etc.)
 const prepared = new WeakMap();
 
 const reasonOf = (err) =>
   err instanceof YtdlpError ? friendlyReason[err.kind] || err.message : err?.message || String(err);
+
+/** YouTube hands out its audio links a few seconds before it accepts them. */
+async function waitAvailable(prep) {
+  const wait = prep.stream?.availableAt ? prep.stream.availableAt + 300 - Date.now() : 0;
+  if (wait > 0) await sleep(Math.min(wait, 15_000));
+}
 
 /** Copy of a track for looping the queue (new id, same audio). */
 const cloneTrack = (t) => ({ ...t, id: crypto.randomUUID(), addedAt: Date.now() });
@@ -56,11 +67,10 @@ export function publicTrack(t) {
 }
 
 export class GuildPlayer extends EventEmitter {
-  constructor(guild, cache) {
+  constructor(guild) {
     super();
     this.guild = guild;
     this.guildId = guild.id;
-    this.cache = cache;
     const s = getGuildSettings(guild.id);
     this.volume = s.volume;
     this.autoplay = Boolean(s.autoplay);
@@ -79,7 +89,6 @@ export class GuildPlayer extends EventEmitter {
     this.resource = null;
     this.playInfo = null;
     this.currentPrep = null;
-    this.pinnedKey = null;
     this.seekOffset = 0;
     this.failStreak = 0;
     this.streamRestarts = 0;
@@ -281,11 +290,18 @@ export class GuildPlayer extends EventEmitter {
   seek(seconds) {
     const t = this.current;
     if (!t || !this.currentPrep || this.loading) throw new UserError('Nothing is playing.');
-    if (t.isLive || (this.currentPrep.mode === 'stream' && !t.duration)) throw new UserError("You can't seek in a live stream.");
+    if (!this.canSeek()) throw new UserError("You can't seek in a live stream.");
     const max = t.duration ? Math.max(0, t.duration - 1) : seconds;
     const s = Math.max(0, Math.min(max, Math.floor(seconds)));
     this.play(t, this.currentPrep, s, ++this.playToken);
     return s;
+  }
+
+  canSeek() {
+    const t = this.current;
+    if (!t || !this.currentPrep || t.isLive) return false;
+    // ffmpeg can jump around in a direct link; a yt-dlp pipe needs to know where the song ends.
+    return this.currentPrep.mode === 'direct' || Boolean(t.duration);
   }
 
   setVolume(v) {
@@ -403,14 +419,14 @@ export class GuildPlayer extends EventEmitter {
 
     let prep;
     try {
-      prep = await this.prepare(track);
+      prep = await this.ready(track, await this.prepare(track));
     } catch (err) {
       // A prefetch that failed on a hiccup gets one fresh try.
       if (token === this.playToken && ['network', 'unknown'].includes(err?.kind) && !track._retried) {
         track._retried = true;
         prepared.delete(track);
         try {
-          prep = await this.prepare(track);
+          prep = await this.ready(track, await this.prepare(track));
         } catch (err2) {
           err = err2;
         }
@@ -523,31 +539,41 @@ export class GuildPlayer extends EventEmitter {
     throw firstErr || lastErr || new YtdlpError('nothing playable was found', 'unavailable');
   }
 
+  /** Look up the song's audio stream (nothing is downloaded; it plays straight from the site). */
   async fetchAudio(track, url) {
-    const longOrLive = track.isLive || (track.duration && track.duration > config.maxCacheTrackSeconds);
-    if (longOrLive) return { mode: 'stream', url };
-    const r = await this.cache.ensure(url, { maxSeconds: config.maxCacheTrackSeconds });
-    if (!r.file) return { mode: 'stream', url }; // turned out to be live or too long to keep
-    if (r.info?.duration) track.duration = r.info.duration;
-    if (!track.thumbnail && r.info?.thumbnail) track.thumbnail = r.info.thumbnail;
-    return { mode: 'file', file: r.file, key: r.key, gainDb: r.info?.gainDb ?? null };
+    const stream = await resolveStream(url);
+    if (stream.duration) track.duration = stream.duration;
+    if (stream.isLive) track.isLive = true;
+    if (!track.thumbnail && stream.thumbnail) track.thumbnail = stream.thumbnail;
+    return { mode: stream.direct ? 'direct' : 'pipe', url, stream };
+  }
+
+  /** Last checks before a prepared song starts: refresh an old link, wait until YouTube accepts it. */
+  async ready(track, prep) {
+    if (prep.mode !== 'direct') return prep;
+    if (prep.stream.expiresAt && prep.stream.expiresAt - Date.now() < 10 * 60_000) {
+      prepared.delete(track);
+      prep = await this.prepare(track);
+    }
+    await waitAvailable(prep);
+    return prep;
   }
 
   play(track, prep, seek, token) {
     this.killProcs();
     const args = ['-hide_banner', '-loglevel', 'error'];
     let yt = null;
-    if (seek > 0) args.push('-ss', String(seek));
-    if (prep.mode === 'file') args.push('-nostdin', '-i', prep.file);
-    else {
+    if (prep.mode === 'direct') {
+      args.push('-nostdin', ...ffmpegInputArgs(prep.stream));
+      if (seek > 0) args.push('-ss', String(seek)); // before -i: jumps there instantly
+      args.push('-i', prep.stream.url);
+    } else {
       yt = spawnStream(prep.url);
+      if (seek > 0) args.push('-ss', String(seek));
       args.push('-i', 'pipe:0');
     }
-    const filters = [];
-    if (prep.gainDb) filters.push(`volume=${prep.gainDb}dB`);
-    if (prep.gainDb > 0) filters.push('alimiter=limit=0.97:level=false');
     args.push('-vn');
-    if (filters.length) args.push('-af', filters.join(','));
+    if (config.normalizeAudio) args.push('-af', LOUDNORM);
     args.push('-ac', '2', '-ar', '48000', '-f', 's16le', 'pipe:1');
 
     const ff = spawn(config.ffmpegPath, args, {
@@ -580,11 +606,6 @@ export class GuildPlayer extends EventEmitter {
     this.resource = resource;
     this.currentPrep = prep;
     this.seekOffset = seek;
-    if (prep.key !== this.pinnedKey) {
-      if (this.pinnedKey) this.cache.unpin(this.pinnedKey);
-      this.pinnedKey = prep.key || null;
-      if (this.pinnedKey) this.cache.pin(this.pinnedKey);
-    }
     this.player.play(resource);
     if (this.pausedBy) this.player.pause();
     this.loading = false;
@@ -609,31 +630,47 @@ export class GuildPlayer extends EventEmitter {
     for (let i = 0; i < 10 && (info.ffExit === null || (info.yt && info.ytExit === null)); i++) await sleep(100);
     if (token !== this.playToken) return;
 
-    if (info.prep.mode === 'stream') {
-      const endedEarly = track.isLive || !track.duration || pos < track.duration - 10;
-      const crashed = info.ytExit !== 0 || (info.ffExit !== 0 && info.ffExit !== null);
-      if (endedEarly && crashed) {
-        if (pos < 5 && this.streamRestarts === 0) {
-          return this.onTrackFailed(track, info.yt?.getError?.() || new Error('stream failed'));
-        }
-        if (this.streamRestarts < MAX_STREAM_RESTARTS) {
-          this.streamRestarts++;
-          log.info(`[${this.guild.name}] stream dropped at ${pos.toFixed(0)}s, reconnecting`);
-          return this.play(track, info.prep, track.isLive || !track.duration ? 0 : Math.floor(pos), ++this.playToken);
-        }
+    const played = pos - this.seekOffset; // seconds since this ffmpeg started
+    const endedEarly = track.isLive || !track.duration || pos < track.duration - 10;
+    const crashed =
+      (info.ffExit !== 0 && info.ffExit !== null) ||
+      (info.yt && info.ytExit !== 0) ||
+      (info.prep.mode === 'direct' && track.duration > 0); // a direct link that ends early was cut off
+    if (endedEarly && crashed) {
+      const why = (info.ffErr.trim() || info.yt?.getStderr?.().trim() || '').split(/\r?\n/).at(-1);
+      log.info(`[${this.guild.name}] ${info.prep.mode} stream stopped at ${pos.toFixed(0)}s: ${why || 'no error text'}`);
+      const at = track.isLive || !track.duration ? 0 : Math.floor(pos);
+      if (played < 5 && info.prep.mode === 'direct') {
+        // The site refused its own link (expired, or it wants cookies): let yt-dlp fetch it instead.
+        return this.play(track, { ...info.prep, mode: 'pipe' }, at, ++this.playToken);
       }
-    } else if (info.ffExit && pos < 3) {
-      // The cached file is broken: throw it away and download again once.
-      log.warn(`[${this.guild.name}] ffmpeg failed on ${info.prep.file}: ${info.ffErr.trim()}`);
-      if (info.prep.key) this.cache.remove(info.prep.key);
-      prepared.delete(track);
-      if (!track._redownloaded) {
-        track._redownloaded = true;
-        return this.startTrack(track);
+      if (played < 5 && this.streamRestarts === 0) {
+        return this.onTrackFailed(track, info.yt?.getError?.() || new Error('the audio stream could not be opened'));
       }
-      return this.onTrackFailed(track, new Error('the audio file could not be decoded'));
+      if (this.streamRestarts < MAX_STREAM_RESTARTS) {
+        this.streamRestarts++;
+        return this.reconnect(track, info.prep, at, ++this.playToken);
+      }
     }
     return this.advance('ended');
+  }
+
+  /** Carry on at `at` seconds after the connection dropped mid-song. */
+  async reconnect(track, prep, at, token) {
+    log.info(`[${this.guild.name}] reconnecting at ${at}s`);
+    if (prep.mode === 'direct' && prep.stream.expiresAt && prep.stream.expiresAt < Date.now() + 60_000) {
+      this.loading = true;
+      this.emitUpdate();
+      try {
+        prep = await this.fetchAudio(track, track.playUrl);
+        prepared.set(track, Promise.resolve(prep));
+        await waitAvailable(prep);
+      } catch {
+        prep = { ...prep, mode: 'pipe' };
+      }
+      if (token !== this.playToken) return;
+    }
+    this.play(track, prep, at, token);
   }
 
   killProcs() {
@@ -651,13 +688,9 @@ export class GuildPlayer extends EventEmitter {
     this.resource = null;
     this.currentPrep = null;
     this.playInfo = null;
-    if (this.pinnedKey) {
-      this.cache.unpin(this.pinnedKey);
-      this.pinnedKey = null;
-    }
   }
 
-  /** Get the next song ready (download it) while this one plays, so there is no gap. */
+  /** Look up the next song's stream while this one plays, so it starts without a pause. */
   async prefetch() {
     let next = this.queue[0];
     if (!next && this.autoplay && this.current && this.loop !== 'track' && !this.prefetching) {
@@ -735,7 +768,7 @@ export class GuildPlayer extends EventEmitter {
         ? {
             ...publicTrack(this.current),
             position: this.position(),
-            seekable: !this.loading && !this.current.isLive && !(this.currentPrep?.mode === 'stream' && !this.current.duration),
+            seekable: !this.loading && this.canSeek(),
           }
         : null,
       queue: this.queue.map(publicTrack),
@@ -750,16 +783,15 @@ export class GuildPlayer extends EventEmitter {
 
 /** Keeps one GuildPlayer per server and re-emits their events with the guild id. */
 export class PlayerManager extends EventEmitter {
-  constructor(cache) {
+  constructor() {
     super();
-    this.cache = cache;
     this.players = new Map();
   }
 
   get(guild) {
     let p = this.players.get(guild.id);
     if (!p) {
-      p = new GuildPlayer(guild, this.cache);
+      p = new GuildPlayer(guild);
       p.on('update', () => this.emit('update', guild.id, p));
       p.on('notice', (n) => this.emit('notice', guild.id, p, n));
       p.on('trackStart', (t) => this.emit('trackStart', guild.id, p, t));

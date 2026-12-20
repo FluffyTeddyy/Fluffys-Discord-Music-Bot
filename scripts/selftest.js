@@ -8,11 +8,10 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'musicbot-selftest-'));
 if (!process.env.DATA_DIR && !fs.existsSync(path.join(import.meta.dirname, '..', '.env'))) process.env.DATA_DIR = tmp;
 
 const { config } = await import('../src/config.js');
-const { run } = await import('../src/util/proc.js');
+const { run, sleep } = await import('../src/util/proc.js');
 const ytdlp = await import('../src/sources/ytdlp.js');
 const { searchBest } = await import('../src/sources/resolve.js');
 const { fetchSpotify } = await import('../src/sources/spotify.js');
-const { measureGain } = await import('../src/player/cache.js');
 
 let failed = 0;
 async function check(name, fn) {
@@ -68,20 +67,27 @@ await check('YouTube search', async () => {
   return `${found.title} (${found.channel})`;
 });
 
-let file;
-await check('YouTube download (this is the part that breaks when YouTube changes things)', async () => {
-  const url = found?.url || 'https://www.youtube.com/watch?v=dQw4w9WgXcQ';
-  const r = await ytdlp.download(url, tmp, 'selftest');
-  if (!r.file) throw new Error('nothing downloaded');
-  file = r.file;
-  return `${(fs.statSync(file).size / 1e6).toFixed(1)} MB`;
+let stream;
+await check('YouTube audio stream (this is the part that breaks when YouTube changes things)', async () => {
+  stream = await ytdlp.resolveStream(found?.url || 'https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+  if (!stream.url) throw new Error('no audio stream found');
+  return stream.direct ? 'found, plays directly' : 'found, plays through yt-dlp';
 });
 
-await check('Decode + loudness measurement', async () => {
-  if (!file) throw new Error('skipped (no download)');
-  const gain = await measureGain(file);
-  if (gain === null) throw new Error('ffmpeg could not read the file');
-  return `would adjust by ${gain.toFixed(1)} dB`;
+await check('Streaming + decoding 5 seconds of it', async () => {
+  if (!stream?.direct) throw new Error(stream ? 'skipped (not a direct stream)' : 'skipped (no stream)');
+  const wait = stream.availableAt + 300 - Date.now();
+  if (wait > 0) await sleep(Math.min(wait, 15_000));
+  const out = path.join(tmp, 'sample.raw');
+  const r = await run(
+    config.ffmpegPath,
+    ['-hide_banner', '-loglevel', 'error', '-nostdin', ...ytdlp.ffmpegInputArgs(stream), '-ss', '30', '-i', stream.url,
+      '-t', '5', '-vn', '-af', 'loudnorm=I=-14:TP=-1.5:LRA=11', '-ac', '2', '-ar', '48000', '-f', 's16le', '-y', out],
+    { timeoutMs: 60_000 },
+  );
+  const bytes = fs.existsSync(out) ? fs.statSync(out).size : 0;
+  if (r.code !== 0 || bytes < 4 * 192_000) throw new Error(r.stderr.trim().split('\n').pop() || 'no audio came out');
+  return 'ok';
 });
 
 await check('Spotify links (no account needed)', async () => {
@@ -90,7 +96,7 @@ await check('Spotify links (no account needed)', async () => {
 });
 
 await check('Data folder writable', () => {
-  const f = path.join(config.cacheDir, '.write-test');
+  const f = path.join(config.dataDir, '.write-test');
   fs.writeFileSync(f, 'ok');
   fs.rmSync(f);
   return config.dataDir;

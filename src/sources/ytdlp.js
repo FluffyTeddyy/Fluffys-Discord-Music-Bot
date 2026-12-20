@@ -151,38 +151,65 @@ export async function search(query, n = 5, site = 'yt') {
     .filter((t) => t.url);
 }
 
+// Protocols ffmpeg can open by itself (everything else goes through the yt-dlp pipe).
+const DIRECT_PROTOCOLS = new Set(['http', 'https', 'm3u8', 'm3u8_native']);
+
 /**
- * Download the best audio of `url` into `dir/<key>.<ext>`.
- * Resolves with { file, info } — or { file: null, info: null } when the video is live or longer
- * than `maxSeconds` (those are streamed instead of cached).
- * The 'Sleeping x seconds as required by the site' wait happens in here, which is why the
- * player prepares the next song in advance.
+ * Turn yt-dlp's -J output (with -f bestaudio/best) into what the player needs to stream it.
+ * `direct` is true when ffmpeg can read `url` straight from the site; otherwise the player
+ * pipes the audio through yt-dlp (live streams, cookie-protected or segmented formats).
  */
-export async function download(url, dir, key, { maxSeconds = 1800, timeoutMs = 10 * 60_000 } = {}) {
-  const args = [
-    ...baseArgs(),
-    '-f', 'bestaudio/best',
-    '--no-mtime',
-    '--no-simulate',
-    '--match-filter', `!is_live & live_status!=is_live & duration<=?${Math.round(maxSeconds)}`,
-    '--print', 'after_move:%(.{filepath,id,title,track,artist,uploader,channel,duration,thumbnail,webpage_url,extractor_key})j',
-    '-o', path.join(dir, `${key}.%(ext)s`),
-    '--', url,
-  ];
-  const { code, stdout, stderr } = await run(config.ytdlpPath, args, { timeoutMs });
-  if (code !== 0) throw fail(stderr, `download failed (code ${code})`);
-  const line = stdout.trim().split(/\r?\n/).filter((l) => l.startsWith('{')).at(-1);
-  // --print makes yt-dlp quiet, so a clean exit without output means the match filter skipped it
-  // (live stream or too long to cache).
-  if (!line) return { file: null, info: null };
-  const info = JSON.parse(line);
-  if (!info.filepath || !fs.existsSync(info.filepath)) throw fail(stderr, 'downloaded file is missing');
-  return { file: info.filepath, info };
+export function streamInfo(info) {
+  const fmt = info.requested_formats?.length === 1 ? info.requested_formats[0] : info;
+  const url = fmt.url || '';
+  const protocol = String(fmt.protocol || '').split('+')[0];
+  const isLive = Boolean(info.is_live || info.live_status === 'is_live');
+  const expire = url.match(/[?&/]expire[=/](\d{9,})/);
+  const availableAt = Number(fmt.available_at || info.available_at) || 0;
+  return {
+    url,
+    headers: fmt.http_headers || info.http_headers || {},
+    // YouTube refuses the audio URL (403) until this moment, a few seconds after it's handed out.
+    availableAt: availableAt ? availableAt * 1000 : 0,
+    expiresAt: expire ? Number(expire[1]) * 1000 : 0,
+    direct: Boolean(url) && DIRECT_PROTOCOLS.has(protocol) && !fmt.cookies && !isLive && !(info.requested_formats?.length > 1),
+    isLive,
+    duration: Number(info.duration) || 0,
+    thumbnail: info.thumbnail || '',
+  };
 }
 
 /**
- * Stream mode for live streams and very long videos: yt-dlp writes the media to stdout.
- * Returns the child process; its stdout is the media stream.
+ * Find the audio stream of a page URL without downloading anything (takes a few seconds,
+ * which is why the player does this for the next song while the current one plays).
+ */
+export async function resolveStream(url, { timeoutMs = 60_000 } = {}) {
+  const info = await getJson(url, { extra: ['-f', 'bestaudio/best'], timeoutMs });
+  return streamInfo(info);
+}
+
+/** ffmpeg input options that make it read `s` (from streamInfo) like the site expects. */
+export function ffmpegInputArgs(s) {
+  const args = [
+    '-reconnect', '1',
+    '-reconnect_streamed', '1',
+    '-reconnect_on_network_error', '1',
+    '-reconnect_delay_max', '5',
+    '-rw_timeout', '20000000', // give up on a connection that hangs for 20 s (then it reconnects)
+  ];
+  const ua = Object.entries(s.headers || {}).find(([k]) => k.toLowerCase() === 'user-agent')?.[1];
+  const other = Object.entries(s.headers || {})
+    .filter(([k, v]) => k.toLowerCase() !== 'user-agent' && v != null && !/[\r\n]/.test(`${k}${v}`))
+    .map(([k, v]) => `${k}: ${v}\r\n`)
+    .join('');
+  if (ua && !/[\r\n]/.test(ua)) args.push('-user_agent', ua);
+  if (other) args.push('-headers', other);
+  return args;
+}
+
+/**
+ * Pipe mode for live streams and formats ffmpeg can't open itself: yt-dlp writes the media
+ * to stdout. Returns the child process; its stdout is the media stream.
  */
 export function spawnStream(url) {
   const args = [...baseArgs(), '-f', 'bestaudio/best', '--no-part', '-o', '-', '--', url];

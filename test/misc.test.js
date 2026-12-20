@@ -12,8 +12,7 @@ process.env.DASHBOARD_SECRET = 'test-secret-test-secret-test-secret-1234';
 const { parseTime, fmtTime } = await import('../src/discord/ui.js');
 const { makeToken, verifyToken } = await import('../src/dashboard/server.js');
 const { parseYouTubeUrl } = await import('../src/sources/resolve.js');
-const { classifyError } = await import('../src/sources/ytdlp.js');
-const { cacheKeyFor } = await import('../src/player/cache.js');
+const { classifyError, streamInfo, ffmpegInputArgs } = await import('../src/sources/ytdlp.js');
 
 test('parseTime / fmtTime', () => {
   assert.equal(parseTime('1:30'), 90);
@@ -57,7 +56,38 @@ test('yt-dlp errors are classified', () => {
   assert.equal(classifyError('ERROR: [youtube] x: This video is unavailable').kind, 'unavailable');
 });
 
-test('cache keys', () => {
-  assert.equal(cacheKeyFor('https://www.youtube.com/watch?v=dQw4w9WgXcQ'), 'yt_dQw4w9WgXcQ');
-  assert.match(cacheKeyFor('https://soundcloud.com/a/b'), /^u_[0-9a-f]{20}$/);
+test('streamInfo: YouTube audio is read directly once it is available', () => {
+  const s = streamInfo({
+    duration: 212,
+    available_at: 1766000006,
+    requested_formats: [
+      {
+        url: 'https://rr1.googlevideo.com/videoplayback?expire=1766021600&itag=251',
+        protocol: 'https',
+        http_headers: { 'User-Agent': 'UA', Accept: '*/*' },
+      },
+    ],
+  });
+  assert.equal(s.direct, true);
+  assert.equal(s.availableAt, 1766000006000);
+  assert.equal(s.expiresAt, 1766021600000);
+  assert.equal(s.duration, 212);
+  assert.deepEqual(ffmpegInputArgs(s).slice(-4), ['-user_agent', 'UA', '-headers', 'Accept: */*\r\n']);
+});
+
+test('streamInfo: live, cookie and segmented formats go through yt-dlp', () => {
+  const base = { url: 'https://example.com/a.m4a', protocol: 'https' };
+  assert.equal(streamInfo(base).direct, true);
+  assert.equal(streamInfo({ ...base, is_live: true }).direct, false);
+  assert.equal(streamInfo({ ...base, cookies: 'a=b' }).direct, false);
+  assert.equal(streamInfo({ ...base, protocol: 'http_dash_segments' }).direct, false);
+  assert.equal(streamInfo({ ...base, protocol: 'm3u8_native' }).direct, true);
+  assert.equal(streamInfo({ requested_formats: [base, base] }).direct, false);
+  assert.equal(streamInfo({}).direct, false);
+});
+
+test('ffmpegInputArgs drops headers that could inject extra lines', () => {
+  const args = ffmpegInputArgs({ headers: { 'User-Agent': 'x\r\nEvil: 1', A: 'ok', B: 'bad\nline' } });
+  assert.ok(!args.includes('-user_agent'));
+  assert.equal(args[args.indexOf('-headers') + 1], 'A: ok\r\n');
 });

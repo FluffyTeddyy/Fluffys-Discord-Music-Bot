@@ -1,5 +1,7 @@
 # Music bot image. Works on a Raspberry Pi with a 64-bit OS (arm64) and on normal PCs (amd64).
 FROM node:24-bookworm-slim
+# update.sh removes old images by this label after an update
+LABEL app=discord-music-bot
 
 ENV NODE_ENV=production \
     DATA_DIR=/data \

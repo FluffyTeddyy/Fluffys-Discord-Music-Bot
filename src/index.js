@@ -1,10 +1,11 @@
 // Entry point: Discord client, slash-command registration, dashboard, updater.
+import fs from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
 import { Client, EmbedBuilder, Events, GatewayIntentBits, version as djsVersion } from 'discord.js';
 import { generateDependencyReport } from '@discordjs/voice';
 import { config } from './config.js';
 import { logger } from './log.js';
-import { AudioCache } from './player/cache.js';
 import { PlayerManager } from './player/GuildPlayer.js';
 import { NowPlayingMessages, COLOR, fmtTime } from './discord/ui.js';
 import { commandData, createInteractionHandler } from './discord/commands.js';
@@ -24,9 +25,31 @@ const INVITE_PERMISSIONS = '3230720';
 const startedAt = Date.now();
 
 const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates] });
-const cache = new AudioCache(config.cacheDir, config.cacheMaxBytes);
-const manager = new PlayerManager(cache);
+const manager = new PlayerManager();
+
+// Older versions downloaded every song into data/cache before playing it. Songs stream now,
+// so free that space on the SD card.
+const oldCache = path.join(config.dataDir, 'cache');
+if (fs.existsSync(oldCache)) {
+  fs.rm(oldCache, { recursive: true, force: true }, (err) => {
+    if (err) log.warn(`Could not remove the old song cache ${oldCache}: ${err.message}`);
+    else log.info('Removed the old song cache (songs stream now instead of downloading first).');
+  });
+}
 const np = new NowPlayingMessages(client, manager);
+
+// The nightly updater (update.sh) reads this to wait until no music is playing.
+const activityFile = path.join(config.dataDir, 'activity.json');
+let lastActivity = { playing: -1, at: 0 };
+function writeActivity() {
+  const playing = manager.all().filter((p) => p.current).length;
+  if (playing === lastActivity.playing && Date.now() - lastActivity.at < 5 * 60_000) return;
+  lastActivity = { playing, at: Date.now() };
+  fs.writeFile(activityFile, JSON.stringify(lastActivity), (err) => {
+    if (err) log.debug(`Could not write ${activityFile}: ${err.message}`);
+  });
+}
+setInterval(writeActivity, 15_000).unref();
 
 let cachedYtdlpVersion = null;
 async function getYtdlpVersion() {
@@ -42,7 +65,6 @@ const mb = (bytes) => `${Math.round(bytes / 1024 / 1024)} MB`;
 async function status() {
   const players = manager.all();
   const playing = players.filter((p) => p.current).length;
-  const cs = cache.stats();
   const up = updaterStatus();
   let updateLine = 'off (set YTDLP_UPDATE_CMD)';
   if (up.enabled) {
@@ -59,11 +81,6 @@ async function status() {
       { name: 'Playing in', value: `${playing} of ${client.guilds.cache.size} servers`, inline: true },
       { name: 'yt-dlp', value: await getYtdlpVersion(), inline: true },
       { name: 'Auto-update', value: updateLine, inline: true },
-      {
-        name: 'Song cache',
-        value: `${cs.songs} songs, ${mb(cs.bytes)} of ${mb(cs.maxBytes)}`,
-        inline: true,
-      },
       {
         name: 'Memory',
         value: `${mb(process.memoryUsage().rss)} used, ${mb(os.freemem())} free`,
@@ -146,6 +163,9 @@ async function shutdown(signal) {
   shuttingDown = true;
   log.info(`${signal} received, shutting down…`);
   stopUpdater();
+  try {
+    fs.writeFileSync(activityFile, JSON.stringify({ playing: 0, at: Date.now() }));
+  } catch {}
   for (const p of manager.all()) {
     try {
       p.stop();
